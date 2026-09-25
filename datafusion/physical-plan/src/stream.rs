@@ -733,12 +733,14 @@ impl RecordBatchStream for BatchSplitStream {
 /// shrinking the reservation as batches are consumed.
 /// The original reservation must have its batch sizes calculated using [`get_record_batch_memory_size`]
 /// On error, the reservation is *NOT* freed, until the stream is dropped.
+#[allow(dead_code)] // `ExternalSorter` reserves shared buffers once instead
 pub(crate) struct ReservationStream {
     schema: SchemaRef,
     inner: SendableRecordBatchStream,
     reservation: MemoryReservation,
 }
 
+#[allow(dead_code)]
 impl ReservationStream {
     pub(crate) fn new(
         schema: SchemaRef,

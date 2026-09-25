@@ -35,7 +35,6 @@ use crate::spill::get_record_batch_memory_size;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::{GetSlicedSize, SpillManager};
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
-use crate::stream::ReservationStream;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 use crate::topk::TopK;
 use crate::topk::TopKDynamicFilters;
@@ -51,7 +50,8 @@ use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::config::SpillCompression;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::{
-    get_available_parallelism, memory::RecordBatchMemoryCounter,
+    get_available_parallelism,
+    memory::{RecordBatchMemoryCounter, get_record_batch_memory_releases},
 };
 use datafusion_common::{
     DataFusionError, Result, assert_eq_or_internal_err, assert_or_internal_err,
@@ -1040,39 +1040,30 @@ impl ExternalSorter {
             // Sort the batch immediately and get all output batches
             let sorted_batches = sort_batch_chunked(&batch, &expressions, batch_size)?;
 
-            // Chunked output can retain shared buffers in every batch and
-            // exceed the input estimate. Borrow only already-reserved spill
-            // workspace; any remainder still uses the original sort consumer.
-            let total_sorted_size: usize = sorted_batches
-                .iter()
-                .map(get_record_batch_memory_size)
-                .sum();
+            // Output batches can share buffers: reserve each buffer once, until
+            // the last queued batch referencing it is emitted. Borrow only
+            // already-reserved spill workspace; any remainder still uses the
+            // original sort consumer.
+            let releases = get_record_batch_memory_releases(&sorted_batches);
+            let total_sorted_size: usize = releases.iter().sum();
             let mut workspace =
                 merge_pool.borrow(total_sorted_size.saturating_sub(reservation.size()));
             reservation
                 .try_resize(total_sorted_size - workspace.size())
                 .map_err(Self::err_with_oom_context)?;
 
-            if workspace.size() == 0 {
-                return Ok(Box::pin(ReservationStream::new(
-                    Arc::clone(&schema),
-                    Box::pin(RecordBatchStreamAdapter::new(
-                        Arc::clone(&schema),
-                        futures::stream::iter(sorted_batches.into_iter().map(Ok)),
-                    )),
-                    reservation,
-                )) as SendableRecordBatchStream);
-            }
-
             // Return borrowed workspace first so the merge's cursors can reuse
             // it immediately. Both reservations also release on stream drop.
-            let batches = sorted_batches.into_iter().map(move |batch| {
-                let size = get_record_batch_memory_size(&batch);
-                let borrowed = size.min(workspace.size());
-                workspace.shrink(borrowed);
-                reservation.shrink(size - borrowed);
-                Ok(batch)
-            });
+            let batches =
+                sorted_batches
+                    .into_iter()
+                    .zip(releases)
+                    .map(move |(batch, size)| {
+                        let borrowed = size.min(workspace.size());
+                        workspace.shrink(borrowed);
+                        reservation.shrink(size - borrowed);
+                        Ok(batch)
+                    });
             Result::<_, DataFusionError>::Ok(Box::pin(RecordBatchStreamAdapter::new(
                 Arc::clone(&schema),
                 futures::stream::iter(batches),
@@ -2810,6 +2801,73 @@ mod tests {
             self.aborted.notify_one();
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn sort_shared_view_buffers_fit_and_release() -> Result<()> {
+        for consume_batches in [1, 8] {
+            let rows = 8192;
+            let body = StringViewArray::from_iter_values(
+                (0..rows).map(|i| format!("{i:08}{}", "x".repeat(1016))),
+            );
+            let shared_bytes: usize =
+                body.data_buffers().iter().map(|b| b.capacity()).sum();
+            let ids = Int64Array::from_iter_values((0..rows).map(|i| (i * 4051) % rows));
+            let batch = RecordBatch::try_from_iter(vec![
+                ("id", Arc::new(ids) as ArrayRef),
+                ("body", Arc::new(body) as ArrayRef),
+            ])?;
+            let pool: Arc<dyn MemoryPool> = Arc::new(
+                datafusion_execution::memory_pool::FairSpillPool::new(24 * 1024 * 1024),
+            );
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build_arc()?;
+            let metrics = ExecutionPlanMetricsSet::new();
+            let mut sorter = ExternalSorter::new(
+                0,
+                batch.schema(),
+                [PhysicalSortExpr::new_default(Arc::new(Column::new(
+                    "id", 0,
+                )))]
+                .into(),
+                1024,
+                1024 * 1024,
+                usize::MAX,
+                SpillCompression::Uncompressed,
+                &metrics,
+                runtime,
+            )?;
+            sorter.insert_batch(batch).await?;
+            assert!(!sorter.spilled_before());
+            let mut stream = sorter.sort().await?;
+            let mut expected = 0;
+            for _ in 0..consume_batches {
+                let batch = stream.next().await.unwrap()?;
+                for id in batch.column(0).as_primitive::<Int64Type>().values() {
+                    assert_eq!(*id, expected);
+                    expected += 1;
+                }
+                assert!(pool.reserved() <= 24 * 1024 * 1024);
+                if expected < rows {
+                    assert!(
+                        pool.reserved() >= shared_bytes,
+                        "remaining batches still own the shared buffers"
+                    );
+                }
+            }
+            if consume_batches == 8 {
+                assert_eq!(expected, rows);
+                assert!(stream.next().await.is_none());
+            }
+            drop(stream);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "completion and cancellation release buffers"
+            );
+        }
+        Ok(())
     }
 
     #[derive(Debug, Clone)]

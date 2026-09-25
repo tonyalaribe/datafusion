@@ -444,6 +444,9 @@ fn pushdown_requirement_to_children(
     parent_required: OrderingRequirements,
     parent_fetch: Option<usize>,
 ) -> Result<Option<SortPushdownProposal>> {
+    if !plan.supports_sort_pushdown() {
+        return Ok(None);
+    }
     // Pushing the sort below `plan` moves the parent fetch with it. For
     // example, if LIMIT 2 is applied below a FilterExec that removes half the
     // rows, only one row may remain; and a LIMIT 3 pushed into both inputs of
