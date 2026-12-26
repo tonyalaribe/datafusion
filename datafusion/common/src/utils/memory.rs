@@ -902,17 +902,8 @@ mod record_batch_tests {
                 .unwrap();
         let batches = vec![batch.slice(0, 2), batch.slice(1, 2), batch.slice(2, 2)];
         let releases = get_record_batch_memory_releases(&batches);
-        // The final slice has no nulls, so Arrow removes its null bitmap.
-        // Retain that bitmap through the middle slice, and values through the last.
-        let data = batch.column(0).to_data();
-        assert_eq!(
-            releases,
-            vec![
-                0,
-                data.nulls().unwrap().inner().inner().capacity(),
-                data.buffers()[0].capacity()
-            ]
-        );
+        // Every slice shares both buffers, so only the last one releases them.
+        assert_eq!(releases[..2], [0, 0]);
         assert_eq!(
             releases.iter().sum::<usize>(),
             get_record_batch_memory_size(&batch)

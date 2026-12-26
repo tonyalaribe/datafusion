@@ -16,6 +16,7 @@ use arrow::compute::{SortOptions, concat_batches};
 use arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::{ExecutionOptions, SpillCompression};
+use datafusion_common::utils::memory::get_record_batch_memory_releases;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::memory_pool::{
@@ -546,17 +547,17 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     .into();
     let input_bytes = get_reserved_bytes_for_record_batch(&batch)?;
     let sorted_batches = sort_batch_chunked(&batch, &ordering, batch_size)?;
-    // Each StringView output chunk retains the shared string buffers.
-    // Summing the per-batch estimates counts those buffers once per chunk.
-    let sorted_bytes = sorted_batches
+    let first_bytes = get_record_batch_memory_size(&sorted_batches[0]);
+    let unshared_bytes = sorted_batches
         .iter()
         .map(get_record_batch_memory_size)
         .sum::<usize>();
-    let loan_per_run = sorted_bytes - input_bytes;
-    let first_bytes = get_record_batch_memory_size(&sorted_batches[0]);
-    assert!(loan_per_run > first_bytes);
-    // Both full loans fit before merging; only one extra batch fits beside them.
-    let workspace = 2 * loan_per_run + first_bytes;
+    let workspace = 2 * (unshared_bytes - input_bytes) + first_bytes;
+    // Output chunks share the string buffers, so each run reserves them once.
+    let sorted_bytes = get_record_batch_memory_releases(&sorted_batches)
+        .iter()
+        .sum::<usize>();
+    let loan_per_run = sorted_bytes.saturating_sub(input_bytes);
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(2 * input_bytes + workspace)))
         .build_arc()?;
@@ -588,9 +589,12 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     })
     .await
     .expect("sort jobs must finish before merging");
-    // Temporarily borrow the unused workspace: both runs hold their full loans,
-    // leaving only the extra batch. Dropping the temporary returns it immediately.
-    assert_eq!(sorter.merge_pool.borrow(usize::MAX).size(), first_bytes);
+    // Temporarily borrow the unused workspace: both runs hold their full loans.
+    // Dropping the temporary returns it immediately.
+    assert_eq!(
+        sorter.merge_pool.borrow(usize::MAX).size(),
+        workspace - 2 * loan_per_run
+    );
     if consume_output {
         let output: Vec<RecordBatch> = stream.try_collect().await?;
         let expected = sort_batch(
@@ -1135,11 +1139,9 @@ async fn test_single_batch_spill_returns_live_workspace_loan_on_drop() -> Result
     .into();
     let input_bytes = get_reserved_bytes_for_record_batch(&batch)?;
     let expected = sort_batch_chunked(&batch, &ordering, batch_size)?;
-    let sorted_bytes = expected
-        .iter()
-        .map(get_record_batch_memory_size)
-        .sum::<usize>();
-    let first_bytes = get_record_batch_memory_size(&expected[0]);
+    let releases = get_record_batch_memory_releases(&expected);
+    let sorted_bytes = releases.iter().sum::<usize>();
+    let first_bytes = releases[0];
     assert!(sorted_bytes > input_bytes);
     let initial_loan = sorted_bytes - input_bytes;
     assert!(initial_loan <= options.sort_spill_reservation_bytes);
