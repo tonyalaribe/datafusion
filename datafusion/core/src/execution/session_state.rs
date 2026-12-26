@@ -1149,7 +1149,7 @@ impl SessionState {
 
     /// Remove all prepared plans without changing any other session state.
     pub(crate) fn clear_prepared(&mut self) {
-        self.prepared_plans.clear();
+        Arc::make_mut(&mut self.inner).prepared_plans.clear();
     }
 }
 
@@ -2127,7 +2127,7 @@ struct SessionContextProvider<'a> {
 #[cfg(feature = "sql")]
 impl ContextProvider for SessionContextProvider<'_> {
     fn supports_update_from(&self) -> bool {
-        self.state.query_planner.supports_update_from()
+        self.state.query_planner().supports_update_from()
     }
 
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
