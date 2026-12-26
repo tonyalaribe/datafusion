@@ -21,6 +21,7 @@
 
 use std::sync::Arc;
 
+use super::sort_pushdown::can_push_fetch_through;
 use crate::utils::{
     is_coalesce_partitions, is_repartition, is_sort, is_sort_preserving_merge,
 };
@@ -28,12 +29,13 @@ use crate::utils::{
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Result, assert_or_internal_err};
-use datafusion_physical_plan::ExecutionPlanProperties;
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::execution_plan::EmissionType;
+use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::tree_node::PlanContext;
+use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 use itertools::izip;
 
@@ -102,6 +104,7 @@ pub fn plan_with_order_preserving_variants(
     is_spm_better: bool,
     fetch: Option<usize>,
 ) -> Result<OrderPreservationContext> {
+    let child_fetch = fetch.filter(|_| can_push_fetch_through(&sort_input.plan));
     sort_input.children = sort_input
         .children
         .into_iter()
@@ -112,7 +115,7 @@ pub fn plan_with_order_preserving_variants(
                     node,
                     is_spr_better,
                     is_spm_better,
-                    fetch,
+                    child_fetch,
                 )
             } else {
                 Ok(node)
@@ -294,6 +297,17 @@ pub fn replace_with_order_preserving_variants(
     }
     for child in alternate_plan.children.iter_mut() {
         child.data = false;
+    }
+    // The removed sort's fetch must survive above operators it cannot pass.
+    if let Some(fetch) = requirements.plan.fetch() {
+        let input = Arc::clone(&alternate_plan.plan);
+        let limit: Arc<dyn ExecutionPlan> =
+            if input.output_partitioning().partition_count() == 1 {
+                Arc::new(GlobalLimitExec::new(input, 0, Some(fetch)))
+            } else {
+                Arc::new(LocalLimitExec::new(input, fetch))
+            };
+        alternate_plan = PlanContext::new(limit, false, vec![alternate_plan]);
     }
     Ok(Transformed::yes(alternate_plan))
 }
