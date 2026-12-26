@@ -1120,9 +1120,11 @@ impl FileSource for ParquetSource {
                 encryption_factory: _,
             reverse_row_groups,
             sort_order_for_reorder,
+            // Has no wire field, and a decoded default would split positional scans.
+            allow_repartitioning,
         } = self;
 
-        if schema_provider.is_some() {
+        if schema_provider.is_some() || !allow_repartitioning {
             return Ok(None);
         }
 
