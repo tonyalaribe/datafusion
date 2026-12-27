@@ -1135,11 +1135,12 @@ fn restricted_column(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
             return None;
         }
         let column = in_list.expr().downcast_ref::<Column>()?;
-        let mut values: Vec<&ScalarValue> = Vec::with_capacity(in_list.list().len());
+        let mut values: HashSet<&ScalarValue> =
+            HashSet::with_capacity(in_list.list().len());
         for expr in in_list.list() {
             let value = expr.downcast_ref::<Literal>()?.value();
-            if !value.is_null() && !values.contains(&value) {
-                values.push(value);
+            if !value.is_null() {
+                values.insert(value);
             }
         }
         return Some((column.index(), values.len()));
@@ -2062,6 +2063,12 @@ mod tests {
         assert_eq!(rows(vec!["a", "b", "a"], false)?, Precision::Inexact(2));
         // `NOT IN` selects nearly everything, so the default applies.
         assert_eq!(rows(vec!["a", "b", "c"], true)?, Precision::Inexact(20));
+
+        // Planning asks for these statistics many times, so long lists must stay linear.
+        let long: Vec<String> = (0..50_000).map(|value| value.to_string()).collect();
+        let start = std::time::Instant::now();
+        rows(long.iter().map(String::as_str).collect(), false)?;
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
 
         Ok(())
     }
